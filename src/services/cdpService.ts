@@ -119,6 +119,16 @@ export class CdpService extends EventEmitter {
         });
     }
 
+    private isWorkbenchPage(t: any): boolean {
+        return (
+            t.type === 'page' &&
+            t.webSocketDebuggerUrl &&
+            !t.title?.includes('Launchpad') &&
+            !t.url?.includes('workbench-jetski-agent') &&
+            (t.url?.includes('workbench') || t.title?.includes('Antigravity') || t.title?.includes('Cascade'))
+        );
+    }
+
     async discoverTarget(): Promise<string> {
         let allPages: any[] = [];
         for (const port of this.ports) {
@@ -130,13 +140,7 @@ export class CdpService extends EventEmitter {
             }
         }
 
-        let target = allPages.find(t =>
-            t.type === 'page' &&
-            t.webSocketDebuggerUrl &&
-            !t.title?.includes('Launchpad') &&
-            !t.url?.includes('workbench-jetski-agent') &&
-            (t.url?.includes('workbench') || t.title?.includes('Antigravity') || t.title?.includes('Cascade'))
-        );
+        let target = allPages.find(t => this.isWorkbenchPage(t));
 
         if (!target) {
             target = allPages.find(t =>
@@ -396,7 +400,7 @@ export class CdpService extends EventEmitter {
                 const list = await this.getJson(`http://127.0.0.1:${port}/json/list`);
                 pages.push(...list);
                 // Prioritize recording ports that contain workbench pages
-                const hasWorkbench = list.some((t: any) => t.url?.includes('workbench'));
+                const hasWorkbench = list.some((t: any) => this.isWorkbenchPage(t));
                 if (hasWorkbench && respondingPort === null) {
                     respondingPort = port;
                 }
@@ -416,14 +420,7 @@ export class CdpService extends EventEmitter {
         }
 
         // Filter workbench pages only (exclude Launchpad, Manager, iframe, worker)
-        const workbenchPages = pages.filter(
-            (t: any) =>
-                t.type === 'page' &&
-                t.webSocketDebuggerUrl &&
-                !t.title?.includes('Launchpad') &&
-                !t.url?.includes('workbench-jetski-agent') &&
-                t.url?.includes('workbench'),
-        );
+        const workbenchPages = pages.filter((t: any) => this.isWorkbenchPage(t));
 
         logger.debug(`[CdpService] Searching for workspace "${projectName}" (port=${respondingPort})... ${workbenchPages.length} workbench pages:`);
         for (const p of workbenchPages) {
@@ -495,6 +492,7 @@ export class CdpService extends EventEmitter {
                 const liveTitle = String(result?.result?.value || '');
                 const normalizedLiveTitle = liveTitle.toLowerCase();
                 const normalizedProject = projectName.toLowerCase();
+                const pageUrl = page.url || '';
 
                 if (normalizedLiveTitle.includes(normalizedProject)) {
                     this.currentWorkspaceName = projectName;
@@ -502,8 +500,18 @@ export class CdpService extends EventEmitter {
                     return true;
                 }
 
-                // If title is "Untitled (Workspace)", verify by folder path
-                if (normalizedLiveTitle.includes('untitled') && workspacePath) {
+                // If this is the Agent Manager page, try to switch project inside it
+                const isAgentManager = normalizedLiveTitle === 'antigravity' || pageUrl.includes('56565');
+                if (isAgentManager) {
+                    const switched = await this.ensureActiveProjectInAgentManager(projectName);
+                    if (switched) {
+                        this.currentWorkspaceName = projectName;
+                        return true;
+                    }
+                }
+
+                // Verify by folder path if title match failed
+                if (workspacePath) {
                     const folderMatch = await this.probeWorkspaceFolderPath(projectName, workspacePath);
                     if (folderMatch) {
                         return true;
@@ -557,6 +565,12 @@ export class CdpService extends EventEmitter {
                 const bodyUri = document.body?.getAttribute('data-uri') || '';
                 if (bodyUri) return { found: true, source: 'data-uri', value: bodyUri };
                 
+                // Method 5: Check active project name element in Antigravity standalone app DOM
+                const activeProjectBtn = document.querySelector('.no-focus-agent-input button span');
+                if (activeProjectBtn && activeProjectBtn.textContent) {
+                    return { found: true, source: 'active-project-btn', value: activeProjectBtn.textContent.trim() };
+                }
+                
                 return { found: false };
             })()`;
 
@@ -575,7 +589,9 @@ export class CdpService extends EventEmitter {
 
                 if (
                     normalizedDetected.includes(normalizedProject) ||
-                    normalizedDetected.includes(normalizedWorkspace)
+                    normalizedProject.includes(normalizedDetected) ||
+                    normalizedDetected.includes(normalizedWorkspace) ||
+                    normalizedWorkspace.includes(normalizedDetected)
                 ) {
                     this.currentWorkspaceName = projectName;
                     logger.debug(`[CdpService] Folder path match success: "${projectName}"`);
@@ -753,14 +769,7 @@ export class CdpService extends EventEmitter {
 
             if (pages.length === 0) continue;
 
-            const workbenchPages = pages.filter(
-                (t: any) =>
-                    t.type === 'page' &&
-                    t.webSocketDebuggerUrl &&
-                    !t.title?.includes('Launchpad') &&
-                    !t.url?.includes('workbench-jetski-agent') &&
-                    t.url?.includes('workbench'),
-            );
+            const workbenchPages = pages.filter((t: any) => this.isWorkbenchPage(t));
 
             // Title match
             const titleMatch = workbenchPages.find((t: any) => t.title?.toLowerCase().includes(projectName.toLowerCase()));
@@ -839,6 +848,112 @@ export class CdpService extends EventEmitter {
             }
         }
         return null;
+    }
+
+    /**
+     * Ensure the target project is active in the Antigravity Agent Manager by switching if needed.
+     */
+    private async ensureActiveProjectInAgentManager(projectName: string): Promise<boolean> {
+        try {
+            // 1. Check if we are on the Agent Manager page
+            const urlResult = await this.call('Runtime.evaluate', {
+                expression: 'window.location.href',
+                returnByValue: true,
+            });
+            const pageUrl = String(urlResult?.result?.value || '');
+            const isAgentManager = pageUrl.includes('56565') || pageUrl.includes('localhost') || pageUrl.includes('127.0.0.1');
+            if (!isAgentManager) {
+                return false;
+            }
+
+            // 2. Check the active project name in the DOM
+            const activeProjectExpression = `(() => {
+                const activeProjectBtn = document.querySelector('.no-focus-agent-input button span');
+                if (activeProjectBtn && activeProjectBtn.textContent) {
+                    return activeProjectBtn.textContent.trim();
+                }
+                return '';
+            })()`;
+            const activeProjectRes = await this.call('Runtime.evaluate', {
+                expression: activeProjectExpression,
+                returnByValue: true,
+            });
+            const activeProjectName = String(activeProjectRes?.result?.value || '').toLowerCase();
+            const targetProject = projectName.toLowerCase();
+
+            logger.debug(`[CdpService] Agent Manager active project: "${activeProjectName}", target: "${targetProject}"`);
+
+            // If it already matches (prefix or substring), we are good!
+            if (activeProjectName && (targetProject.includes(activeProjectName) || activeProjectName.includes(targetProject))) {
+                logger.debug(`[CdpService] Project already active in Agent Manager`);
+                return true;
+            }
+
+            // 3. Switch project by clicking the plus button in the sidebar
+            logger.info(`[CdpService] Switching Agent Manager project to "${projectName}"...`);
+            const switchExpression = `(async () => {
+                const wait = (ms) => new Promise(r => setTimeout(r, ms));
+
+                // Find the project section for the target project
+                const projectCards = Array.from(document.querySelectorAll('[data-project-card="true"]'));
+                const targetCard = projectCards.find(card => {
+                    const textEl = card.querySelector('.text-sm.font-medium.truncate');
+                    if (!textEl) return false;
+                    const cardText = textEl.textContent.trim().toLowerCase();
+                    return cardText === '${targetProject}' ||
+                           '${targetProject}'.includes(cardText) ||
+                           cardText.includes('${targetProject}');
+                });
+
+                if (!targetCard) {
+                    return { ok: false, error: 'Project card not found for ${projectName}' };
+                }
+
+                const groupSection = targetCard.closest('.group\\\\/section') || targetCard.parentElement;
+                if (!groupSection) {
+                    return { ok: false, error: 'Group section not found' };
+                }
+
+                // Find the plus button to start a new chat in that project
+                const buttons = Array.from(groupSection.querySelectorAll('button'));
+                const plusBtn = buttons.find(btn => {
+                    const svg = btn.querySelector('svg');
+                    if (svg && svg.innerHTML.includes('M450-450H220')) return true;
+                    const path = btn.querySelector('path');
+                    if (path && path.getAttribute('d')?.startsWith('M450-450H220')) return true;
+                    return false;
+                }) || buttons[1];
+
+                if (!plusBtn) {
+                    return { ok: false, error: 'Plus button not found in section' };
+                }
+
+                plusBtn.click();
+                plusBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                plusBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+                
+                await wait(1500);
+                return { ok: true };
+            })()`;
+
+            const switchRes = await this.call('Runtime.evaluate', {
+                expression: switchExpression,
+                returnByValue: true,
+                awaitPromise: true,
+            });
+
+            const switchResult = switchRes?.result?.value;
+            if (switchResult?.ok) {
+                logger.info(`[CdpService] Successfully switched Agent Manager project to "${projectName}"`);
+                return true;
+            } else {
+                logger.warn(`[CdpService] Failed to switch project in Agent Manager:`, switchResult?.error);
+                return false;
+            }
+        } catch (e: any) {
+            logger.warn(`[CdpService] Error during Agent Manager project verification/switch:`, e.message || e);
+            return false;
+        }
     }
 
     /**
@@ -1126,6 +1241,88 @@ export class CdpService extends EventEmitter {
     }
 
     /**
+     * Submit the message by clicking the Send/Submit button or falling back to the Enter key.
+     */
+    private async submitMessage(contextId?: number): Promise<{ ok: boolean; method: string; error?: string }> {
+        const clickSubmitScript = `(() => {
+            const panel = document.querySelector('.antigravity-agent-side-panel');
+            const scope = panel || document;
+            
+            const buttons = Array.from(scope.querySelectorAll('button, [role="button"]'));
+            const visibleButtons = buttons.filter(b => b.offsetParent !== null);
+            
+            // 1. Look for button with data-tooltip or aria-label/title containing 'send' or 'submit' (excluding cancel/stop)
+            let sendBtn = visibleButtons.find(b => {
+                const tooltip = (b.getAttribute('data-tooltip-id') || '').toLowerCase();
+                const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                const title = (b.getAttribute('title') || '').toLowerCase();
+                const text = (b.textContent || '').toLowerCase().trim();
+                
+                if (tooltip.includes('cancel') || aria.includes('cancel') || title.includes('cancel') ||
+                    tooltip.includes('stop') || aria.includes('stop') || title.includes('stop')) {
+                    return false;
+                }
+                
+                return (
+                    tooltip.includes('send') || tooltip.includes('submit') ||
+                    aria.includes('send') || aria.includes('submit') ||
+                    title.includes('send') || title.includes('submit') ||
+                    text === 'send' || text === 'submit'
+                );
+            });
+            
+            // 2. If not found, look for buttons containing matching SVG classes
+            if (!sendBtn) {
+                const svgClasses = ['lucide-arrow-right', 'lucide-arrow-up', 'lucide-send', 'arrow', 'send', 'submit'];
+                sendBtn = visibleButtons.find(b => {
+                    const svgs = Array.from(b.querySelectorAll('svg'));
+                    return svgs.some(svg => {
+                        const cls = (svg.getAttribute('class') || '').toLowerCase();
+                        return svgClasses.some(sc => cls.includes(sc));
+                    });
+                });
+            }
+            
+            // 3. Fallback: find any button with an arrow/send-like class
+            if (!sendBtn) {
+                sendBtn = visibleButtons.find(b => {
+                    const cls = (b.className || '').toLowerCase();
+                    return cls.includes('send') || cls.includes('submit') || cls.includes('arrow');
+                });
+            }
+            
+            if (sendBtn && typeof sendBtn.click === 'function') {
+                sendBtn.click();
+                sendBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                sendBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+                return { ok: true, method: 'click' };
+            }
+            return { ok: false, error: 'Send button not found' };
+        })()`;
+
+        try {
+            const res = await this.call('Runtime.evaluate', {
+                expression: clickSubmitScript,
+                returnByValue: true,
+                ...(contextId !== undefined ? { contextId } : {}),
+            });
+            const value = res?.result?.value;
+            if (value?.ok) {
+                logger.debug(`[CdpService] Message submitted via send button click.`);
+                return { ok: true, method: 'click' };
+            } else {
+                logger.debug(`[CdpService] Send button click failed or not found: ${value?.error}. Falling back to Enter key.`);
+            }
+        } catch (e: any) {
+            logger.debug(`[CdpService] Error attempting send button click: ${e.message || e}. Falling back to Enter key.`);
+        }
+
+        // Fallback to Enter key
+        await this.pressEnterToSend();
+        return { ok: true, method: 'enter' };
+    }
+
+    /**
      * Detect file input in the UI and attach the specified files.
      */
     private async attachImageFiles(filePaths: string[], contextId?: number): Promise<{ ok: boolean; error?: string }> {
@@ -1276,10 +1473,10 @@ export class CdpService extends EventEmitter {
         await this.call('Input.insertText', { text });
         await new Promise(r => setTimeout(r, 200));
 
-        // 2. Send via Enter key
-        await this.pressEnterToSend();
+        // 2. Submit the message (click button or fallback to Enter key)
+        const submitResult = await this.submitMessage(focusResult.contextId);
 
-        return { ok: true, method: 'enter', contextId: focusResult.contextId };
+        return { ok: true, method: submitResult.method, contextId: focusResult.contextId };
     }
 
     /**
@@ -1322,9 +1519,11 @@ export class CdpService extends EventEmitter {
 
         await this.call('Input.insertText', { text });
         await new Promise(r => setTimeout(r, 200));
-        await this.pressEnterToSend();
 
-        return { ok: true, method: 'enter', contextId: focusResult.contextId };
+        // Submit the message (click button or fallback to Enter key)
+        const submitResult = await this.submitMessage(focusResult.contextId);
+
+        return { ok: true, method: submitResult.method, contextId: focusResult.contextId };
     }
 
     /**

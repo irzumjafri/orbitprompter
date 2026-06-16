@@ -119,8 +119,15 @@ describe('CdpService - Message Injection (Step 5)', () => {
 
         evaluateResponder = (req) => {
             const contextId = req.params.contextId;
-            if (contextId === 2) return { ok: true, method: 'focus' };
-            return { ok: false, error: 'No editor found' };
+            const expr = req.params.expression || '';
+            if (expr.includes('editor.focus()')) {
+                if (contextId === 2) return { ok: true, method: 'focus' };
+                return { ok: false, error: 'No editor found' };
+            }
+            if (expr.includes('querySelectorAll')) {
+                return { ok: false, error: 'Send button not found' };
+            }
+            return { ok: false };
         };
 
         const result = await service.injectMessage('テストメッセージ');
@@ -138,8 +145,15 @@ describe('CdpService - Message Injection (Step 5)', () => {
 
         evaluateResponder = (req) => {
             const contextId = req.params.contextId;
-            if (contextId === 3) return { ok: true, method: 'focus' };
-            return { ok: false, error: 'No editor found' };
+            const expr = req.params.expression || '';
+            if (expr.includes('editor.focus()')) {
+                if (contextId === 3) return { ok: true, method: 'focus' };
+                return { ok: false, error: 'No editor found' };
+            }
+            if (expr.includes('querySelectorAll')) {
+                return { ok: false, error: 'Send button not found' };
+            }
+            return { ok: false };
         };
 
         const result = await service.injectMessage('フォールバックテスト');
@@ -172,8 +186,15 @@ describe('CdpService - Message Injection (Step 5)', () => {
         const targetText = '注入テキスト<script>alert("xss")</script>';
         evaluateResponder = (req) => {
             const contextId = req.params.contextId;
-            if (contextId === 2) return { ok: true, method: 'focus' };
-            return { ok: false, error: 'No editor found' };
+            const expr = req.params.expression || '';
+            if (expr.includes('editor.focus()')) {
+                if (contextId === 2) return { ok: true, method: 'focus' };
+                return { ok: false, error: 'No editor found' };
+            }
+            if (expr.includes('querySelectorAll')) {
+                return { ok: false, error: 'Send button not found' };
+            }
+            return { ok: false };
         };
 
         await service.injectMessage(targetText);
@@ -218,5 +239,36 @@ describe('CdpService - Message Injection (Step 5)', () => {
     it('throws an error when injectMessage is called while not connected', async () => {
         // Call without connecting
         await expect(service.injectMessage('test')).rejects.toThrow();
+    });
+
+    // ---------------------------------------------------------
+    // Test 6: Click success case (succeeds by clicking send button)
+    // ---------------------------------------------------------
+    it('successfully submits via clicking the send button', async () => {
+        await service.connect();
+        await new Promise(r => setTimeout(r, 100));
+        receivedMessages = [];
+
+        evaluateResponder = (req) => {
+            const contextId = req.params.contextId;
+            const expr = req.params.expression || '';
+            if (expr.includes('editor.focus()')) {
+                if (contextId === 2) return { ok: true, method: 'focus' };
+                return { ok: false, error: 'No editor found' };
+            }
+            if (expr.includes('querySelectorAll')) {
+                return { ok: true };
+            }
+            return { ok: false };
+        };
+
+        const result = await service.injectMessage('クリックテスト');
+        expect(result.ok).toBe(true);
+        expect(result.contextId).toBe(2);
+        expect(result.method).toBe('click');
+
+        // Only 4 key events should be dispatched (clearInputField: 4, pressEnterToSend: 0)
+        const keyCalls = receivedMessages.filter(m => m.method === 'Input.dispatchKeyEvent');
+        expect(keyCalls).toHaveLength(4);
     });
 });
