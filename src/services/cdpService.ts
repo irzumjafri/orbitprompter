@@ -876,6 +876,19 @@ export class CdpService extends EventEmitter {
 
             // 2. Check the active project name in the DOM
             const activeProjectExpression = `(() => {
+                const url = window.location.href;
+                const match = url.match(/\\/c\\/([a-zA-Z0-9_-]+)/);
+                const activeConversationId = match ? match[1] : '';
+                if (activeConversationId) {
+                    const activePill = document.querySelector('[data-testid="convo-pill-' + activeConversationId + '"]');
+                    if (activePill) {
+                        const parentSection = activePill.closest('.group\\\\/section') || activePill.parentElement?.closest('.group\\\\/section');
+                        if (parentSection) {
+                            const textEl = parentSection.querySelector('[data-project-card="true"] .text-sm.font-medium.truncate');
+                            if (textEl) return textEl.textContent.trim();
+                        }
+                    }
+                }
                 const activeProjectBtn = document.querySelector('.no-focus-agent-input button span');
                 if (activeProjectBtn && activeProjectBtn.textContent) {
                     return activeProjectBtn.textContent.trim();
@@ -922,6 +935,19 @@ export class CdpService extends EventEmitter {
                     return { ok: false, error: 'Group section not found' };
                 }
 
+                // Check if there are existing conversations in this section
+                const convoSpans = Array.from(groupSection.querySelectorAll('[data-testid^="convo-pill-"]'));
+                if (convoSpans.length > 0) {
+                    const convoBtn = convoSpans[0].closest('[role="button"]') || convoSpans[0].parentElement;
+                    if (convoBtn) {
+                        convoBtn.click();
+                        convoBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                        convoBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+                        await wait(1500);
+                        return { ok: true, method: 'continue-chat' };
+                    }
+                }
+
                 // Find the plus button to start a new chat in that project
                 const buttons = Array.from(groupSection.querySelectorAll('button'));
                 const plusBtn = buttons.find(btn => {
@@ -941,7 +967,7 @@ export class CdpService extends EventEmitter {
                 plusBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
                 
                 await wait(1500);
-                return { ok: true };
+                return { ok: true, method: 'new-chat' };
             })()`;
 
             const switchRes = await this.call('Runtime.evaluate', {
@@ -952,7 +978,7 @@ export class CdpService extends EventEmitter {
 
             const switchResult = switchRes?.result?.value;
             if (switchResult?.ok) {
-                logger.info(`[CdpService] Successfully switched Agent Manager project to "${projectName}"`);
+                logger.info(`[CdpService] Successfully switched Agent Manager project to "${projectName}" (method: ${switchResult.method})`);
                 return true;
             } else {
                 logger.warn(`[CdpService] Failed to switch project in Agent Manager:`, switchResult?.error);
