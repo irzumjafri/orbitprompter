@@ -125,7 +125,12 @@ export class CdpService extends EventEmitter {
             t.webSocketDebuggerUrl &&
             !t.title?.includes('Launchpad') &&
             !t.url?.includes('workbench-jetski-agent') &&
-            (t.url?.includes('workbench') || t.title?.includes('Antigravity') || t.title?.includes('Cascade'))
+            (t.url?.includes('workbench') ||
+             t.title?.includes('Antigravity') ||
+             t.title?.includes('Cascade') ||
+             t.url?.includes('127.0.0.1') ||
+             t.url?.includes('localhost') ||
+             t.url?.includes('56565'))
         );
     }
 
@@ -501,7 +506,10 @@ export class CdpService extends EventEmitter {
                 }
 
                 // If this is the Agent Manager page, try to switch project inside it
-                const isAgentManager = normalizedLiveTitle === 'antigravity' || pageUrl.includes('56565');
+                const isAgentManager = normalizedLiveTitle === 'antigravity' ||
+                                       pageUrl.includes('56565') ||
+                                       pageUrl.includes('127.0.0.1') ||
+                                       pageUrl.includes('localhost');
                 if (isAgentManager) {
                     const switched = await this.ensureActiveProjectInAgentManager(projectName);
                     if (switched) {
@@ -1251,17 +1259,35 @@ export class CdpService extends EventEmitter {
             const buttons = Array.from(scope.querySelectorAll('button, [role="button"]'));
             const visibleButtons = buttons.filter(b => b.offsetParent !== null);
             
-            // 1. Look for button with data-tooltip or aria-label/title containing 'send' or 'submit' (excluding cancel/stop)
-            let sendBtn = visibleButtons.find(b => {
+            // Exclude buttons that are clearly not the send button (e.g. voice recording, mic, attach, cancel)
+            const isExcluded = (b) => {
                 const tooltip = (b.getAttribute('data-tooltip-id') || '').toLowerCase();
                 const aria = (b.getAttribute('aria-label') || '').toLowerCase();
                 const title = (b.getAttribute('title') || '').toLowerCase();
                 const text = (b.textContent || '').toLowerCase().trim();
                 
-                if (tooltip.includes('cancel') || aria.includes('cancel') || title.includes('cancel') ||
-                    tooltip.includes('stop') || aria.includes('stop') || title.includes('stop')) {
-                    return false;
-                }
+                const combined = [tooltip, aria, title, text].join(' ');
+                
+                return (
+                    combined.includes('cancel') ||
+                    combined.includes('stop') ||
+                    combined.includes('voice') ||
+                    combined.includes('record') ||
+                    combined.includes('mic') ||
+                    combined.includes('new chat') ||
+                    combined.includes('attach') ||
+                    combined.includes('upload')
+                );
+            };
+            
+            const candidateButtons = visibleButtons.filter(b => !isExcluded(b));
+            
+            // 1. Look for button with data-tooltip or aria-label/title containing 'send' or 'submit'
+            let sendBtn = candidateButtons.find(b => {
+                const tooltip = (b.getAttribute('data-tooltip-id') || '').toLowerCase();
+                const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                const title = (b.getAttribute('title') || '').toLowerCase();
+                const text = (b.textContent || '').toLowerCase().trim();
                 
                 return (
                     tooltip.includes('send') || tooltip.includes('submit') ||
@@ -1274,7 +1300,7 @@ export class CdpService extends EventEmitter {
             // 2. If not found, look for buttons containing matching SVG classes
             if (!sendBtn) {
                 const svgClasses = ['lucide-arrow-right', 'lucide-arrow-up', 'lucide-send', 'arrow', 'send', 'submit'];
-                sendBtn = visibleButtons.find(b => {
+                sendBtn = candidateButtons.find(b => {
                     const svgs = Array.from(b.querySelectorAll('svg'));
                     return svgs.some(svg => {
                         const cls = (svg.getAttribute('class') || '').toLowerCase();
@@ -1285,7 +1311,7 @@ export class CdpService extends EventEmitter {
             
             // 3. Fallback: find any button with an arrow/send-like class
             if (!sendBtn) {
-                sendBtn = visibleButtons.find(b => {
+                sendBtn = candidateButtons.find(b => {
                     const cls = (b.className || '').toLowerCase();
                     return cls.includes('send') || cls.includes('submit') || cls.includes('arrow');
                 });
